@@ -1,0 +1,6 @@
+results/
+layer/*.so
+layer/xrbench_layer.json
+layer/shaders/*.inc
+__pycache__/
+*.ppm
