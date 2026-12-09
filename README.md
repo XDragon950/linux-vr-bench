@@ -16,8 +16,9 @@ actually hold your headset's refresh rate.
   `steam_appid.txt`, vrperfkit's `dxgi.dll`), even after a crash or Ctrl+C.
 
 Ready-made profiles: **Fallout 4 VR** and **Skyrim VR** (load straight into a location, resolution
-scaling, ini tweak groups) and **Assetto Corsa Competizione** (drives the menus into a live race and
-measures from the cockpit of an AI car). Any other Proton OpenVR game works in `generic` mode.
+scaling, ini tweak groups), **Assetto Corsa Competizione** (drives the menus into a live race and
+measures from the cockpit of an AI car) and **Assetto Corsa** (its built-in benchmark replay, vanilla or with
+Custom Shaders Patch). Any other Proton OpenVR game works in `generic` mode.
 
 ## Requirements
 
@@ -39,6 +40,7 @@ make
 ./vrbench.py skyrimvr --hz 90 --scale 0.9
 ./vrbench.py skyrimvr --hz 72 --scale 0.75 --fsr            # render at 0.75, FSR back to full res
 ./vrbench.py acc --hz 72 --scale 0.727 --tweaks low,lean,ai8,cars12,ue,fxaa,fsrqual
+./vrbench.py ac --hz 72 --scale 0.85
 ./vrbench.py generic --appid 450390 --exe TheLab.exe --seconds 60
 ./vrbench.py analyze results/fo4vr/frames-....csv --hz 72    # re-analyse a log
 ```
@@ -124,6 +126,50 @@ ACC tweak groups (`--tweaks`): presets `epic`, `high`, `mid`, `low`. Then:
 
 ACC caps its pixel density at 2.0, which is `--scale 0.727` here.
 
+### Assetto Corsa
+
+`acs.exe` (the simulator itself, not the launcher) loads whatever `Documents/Assetto Corsa/cfg/race.ini`
+describes, so the `ac` profile (`ac.py`) needs no menus: it turns on AC's built-in benchmark
+(`[BENCHMARK] ACTIVE=1`), a replay of a GT3 race at Spa seen from the cockpit, the same every run. It
+writes `video.ini` (`[CAMERA] MODE=OPENVR`, plus tweak groups), `race.ini`, `openvr.ini` and, on a fresh
+install, AC's default `controls.ini` (CSP won't start without one); all are restored afterwards.
+
+Vanilla AC has no supersampling setting, so `--scale` goes into an `opencomposite.ini` next to `acs.exe`
+(`supersampleRatio`, per axis), also removed afterwards.
+
+Custom Shaders Patch is picked up automatically when `dwrite.dll` is in the game folder (`dwrite=n,b` is
+passed to Wine). Notes from getting it to run:
+- CSP 0.2.11 failed to patch the current Steam build of AC 1.16.4 ("Can't find CarLabel::render" and 84
+  more), on every Proton tried; CSP 0.3.1 works.
+- The profile uses GE-Proton 9-20 (`proton=` in the profile; `--proton` overrides). GE-Proton's AC fix
+  installs .NET, which drops the prefix to Windows Server 2003 until its last step sets Windows 10 again;
+  if that run is killed halfway, the prefix stays on 2003 and Windows 10 installers refuse to run.
+- Switching one prefix between Proton versions (Experimental / GE 11 / GE 9-20) eventually hung prefix
+  updates; recreating it with GE-Proton 9-20 fixed it.
+- CSP's interface fonts (`verdana.ttf`, `verdanai.ttf`, `segoeui.ttf`) go in `content/fonts/system` and in
+  the prefix's `C:\windows\Fonts`.
+
+AC tweak groups: `low` (shadows 1024, no MSAA, world detail 2, small cubemap/mirror, light
+post-processing), `nopost`, `msaa2`, `msaa4`, `noaa`, `shadow512`, `shadow2k`, `nomirror`, `staticrefl`,
+`world0`, `world5`, `nosmoke`, `mirror` (show the headset view in a 1280×720 desktop window). CSP groups,
+written to `cfg/extension/*.ini` and restored afterwards: `csplite` (no TAA, SSLR, local cubemaps; single
+post-processing pass), `nograss`, `noparticles`, `noweatherfx`, `nosmartshadows`, `shortlod` (track/car
+LODs ×0.4/×0.5, 1.5 km far plane), `shortlod2` (×0.25/×0.3, 800 m; list it after `shortlod`), `fewcars`
+(fewer full-detail cars per frame), `cputweaks` (advanced culling thread, render/physics on separate cores).
+
+#### Traffic server (`srp`)
+
+`--tweaks srp,...` joins an [AssettoServer](https://github.com/compujuckel/AssettoServer) on this machine
+(`127.0.0.1:9600`, HTTP 8081) instead of running the benchmark replay: Shutoko Revival Project with the SRP
+car pack and AI traffic on a `fast_lane.aip` spline, i.e. a No Hesi-style session. Start the server first;
+the profile reads its required CSP features from `/api/details` and passes them on in `race.ini`
+(`__CM_EXTENDED=1`, `__FEATURES=...`), as Content Manager does, otherwise the server refuses the client.
+Server notes: `EnableAi: true` needs `MinimumCSPVersion` ≥ 3424 if `EnableCarReset` is on (leave it off),
+every car in the entry list needs its `data.acd`, and the session menu stays up until something starts it.
+A CSP online script (`csp_extra_options.ini` → `[SCRIPT_...] SCRIPT='http://...lua'`) can drive the car
+for repeatable runs: `ac.tryToStart(true)`, then `physics.setCarPosition`/`setCarVelocity` along the AI
+spline each frame (pass the reverse of the travel direction as the heading).
+
 ## The OpenXR layer on its own
 
 The layer works with any OpenXR app and runtime (including a real headset through WiVRn or Monado):
@@ -189,6 +235,39 @@ the top-level `globalOpponentCount`, so those runs had a full grid whatever was 
 grid the game was partly CPU-limited; with 8 AI it is GPU-limited from about 0.5 up, which is where
 upscaling pays off. ACC's own FSR is the one to use for real play: it is a game setting (no layer needed),
 and the HUD stays at full resolution. TAA was the single biggest cost after resolution.
+
+**Assetto Corsa** (built-in benchmark replay, Spa, cockpit of a GT3 car in traffic, 72 Hz, AC's default
+settings unless noted; Arc B390). Vanilla AC is light; CSP 0.3.1 costs about a fifth of the resolution.
+
+| scale (per eye) | vanilla | with CSP 0.3.1 |
+|---|---|---|
+| 1.0 (1760×1980) | 68.4 fps, 96.7 % | 35–36 fps, 46–48 % (2 runs) |
+| 1.0, `low` | 72.0 fps, 100 % | 58.9 fps, 88.8 % |
+| 0.92 | | 54.9 fps, 84.3 % |
+| **0.85 (1495×1682)** | 71.9 fps, 99.9 % | **72.0 fps, 100 %** |
+| 0.727 (1280×1440) | 72.0 fps, 100 % | 72.0 fps, 100 % |
+
+**Assetto Corsa, traffic server** (Shutoko, 75 AI cars at density 1, own car moving at 75 km/h along the
+expressway, CSP 0.3.1, 72 Hz, 45 s; base = `srp,mirror,low,nomirror,staticrefl,shadow512,nosmoke`).
+Here AC is mostly CPU-bound: the GPU sits at 70–80 % while frames miss.
+
+| scale / extra tweaks | fps, at full rate |
+|---|---|
+| 0.6 | 33–38 fps, 34–48 % |
+| 0.6, traffic off / density 0.4 | 34.2 / 35.0 fps (traffic barely matters) |
+| 0.6 `shortlod` | 42.0 fps, 58.6 % |
+| 0.6 `cputweaks` / `world0` | 39.8 / 38.6 fps (noise) |
+| 0.5 `shortlod,cputweaks,world0,csplite` | 55.2 / 54.9 fps, 83 % (2 runs) |
+| 0.45, same without `cputweaks,world0` | 52.3 fps, 79.5 % |
+| 0.5 …`,shortlod2` | 57.0 fps, 83.4 % |
+| **0.5 …`,shortlod2,fewcars`** | **61.1 / 63.0 fps, 91–93 %** (firmware `performance` profile: 60.7) |
+| 0.55, same | 45.8 fps, 57.8 % |
+
+Draw distance (LODs and far plane) is what pays off; the remaining late frames cluster in the last
+~15 s of the route.
+
+With CSP just over budget the frames don't degrade gradually: they fall into a repeating 3-frames-late,
+3-on-time pattern, which is why 0.92 and 1.0 drop so far.
 
 Single runs vary by a few percent (a repeat of Skyrim 90 Hz / 0.9 gave 92.7 %), so leave some margin.
 

@@ -89,6 +89,12 @@ PROFILES = {
         module="acc",             # menus/race/camera are driven by acc.py (virtual gamepad + broadcasting)
         mult_area=False, controllers=None, press=[], warmup=20,   # warmup counts from the race being under way
         base="", tweaks=None),
+    "ac": dict(
+        name="Assetto Corsa", appid="244210", exe="acs.exe",
+        module="ac",              # cfg files and AC's built-in benchmark replay (ac.py)
+        proton="GE-Proton9-20",   # CSP 0.3.1 is known to work on it here; newer Protons untested
+        mult_area=False, controllers=None, press=[], warmup=10,
+        base="", tweaks=None),
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -288,7 +294,10 @@ def run(a, prof):
         sys.exit(f"{prof['name']} (Steam app {prof['appid']}) is not installed.")
     steam, lib, game_dir = found
     exe = game_dir / prof["exe"]
-    proton = find_proton(steam, a.proton)
+    proton = find_proton(steam, a.proton or prof.get("proton"))
+    if not proton and not a.proton and prof.get("proton"):
+        print(f"Note: {prof['proton']} (recommended for {prof['name']}) isn't installed; using the default Proton.")
+        proton = find_proton(steam, None)
     oc = find_opencomposite(a.opencomposite)
     monado_json = find_monado_json(a.monado_json)
     for ok, what in ((exe.exists(), f"the game executable {exe}"),
@@ -369,6 +378,8 @@ def run(a, prof):
                                env=proton_env, cwd=vc.parent, check=False, timeout=300)
         if perfkit:
             overrides.append("dxgi=n,b")
+        if module and hasattr(module, "dll_overrides"):
+            overrides += module.dll_overrides(game_dir)
         if backups:
             mult = (RENDER_MULT * a.scale) ** (2 if prof["mult_area"] else 1)
             settings = (f"[General]\nsStartingConsoleCommand=coc {a.start}\nsIntroSequence=\n"
@@ -383,9 +394,10 @@ def run(a, prof):
                 f.with_name(f.name + ".xrbench-backup").write_bytes(content)
                 module_files.append((f, content))
             if RENDER_MULT * a.scale > module.PD_MAX + 1e-6:
-                print(f"Note: ACC caps pixel density at {module.PD_MAX}; --scale {a.scale:g} becomes "
+                print(f"Note: {prof['name']} caps pixel density at {module.PD_MAX}; --scale {a.scale:g} becomes "
                       f"{module.PD_MAX / RENDER_MULT:.3f} (the most ACC will render).")
-            print(f"Settings: pixel density {gfx['pixelDensity']}, {opponents} AI opponents, "
+            print(f"Settings: pixel density {gfx['pixelDensity']}"
+                  + (f", {opponents} AI opponents" if opponents is not None else "") + ", "
                   + ", ".join(f"{k}={v}" for k, v in gfx.items() if k != "pixelDensity"))
         if vr_backup is not None:
             d = json.loads(vr_backup); d["runtime"] = [oc]
@@ -438,7 +450,8 @@ def run(a, prof):
                                 cwd=exe.parent, env=env,
                                 stdout=open(out / "game.log", "w"), stderr=subprocess.STDOUT, start_new_session=True)
         if module:
-            driver = module.Driver(time.time(), log=lambda m: print(m, flush=True))
+            kw = module.driver_kwargs(a.tweaks) if hasattr(module, "driver_kwargs") else {}
+            driver = module.Driver(time.time(), log=lambda m: print(m, flush=True), **kw)
             driver.csv = str(csv) if "XRBENCH_FSR_DUMP_EVERY" in env else None
             driver.keep_watching = bool(a.watch)
             driver.start()
@@ -460,10 +473,10 @@ def run(a, prof):
                 break
             if driver:
                 if driver.error:
-                    print("ACC: " + driver.error); break
+                    print(f"{prof['name']}: " + driver.error); break
                 if driver.ready is None:
                     if time.time() - driver.launched > 480:
-                        print("ACC: no race after 8 minutes; giving up."); break
+                        print(f"{prof['name']}: not started after 8 minutes; giving up."); break
                     time.sleep(1); continue
                 since = time.monotonic() - driver.ready
                 if since >= a.warmup and idle0 is None:
@@ -538,7 +551,7 @@ def main():
                     help="render resolution per axis relative to a Quest 2 (profiles only; 1.0 = 1832x1920-equivalent)")
     ap.add_argument("--tweaks", type=lambda v: [t for t in v.split(",") if t], default=[],
                     help="comma list of ini tweak groups (fo4vr: " + ",".join(FO4_TWEAKS) + "; skyrimvr: "
-                         + ",".join(SKYRIM_TWEAKS) + "; acc: epic,high,mid,low,lean,nomirror,shadowlow,texhigh,cars12,cars6,res50,res60,res70,fsrperf,fsrbal,fsrqual,ue,fxaa,ai4,ai8,ai12,ai24)")
+                         + ",".join(SKYRIM_TWEAKS) + "; acc: epic,high,mid,low,lean,nomirror,shadowlow,texhigh,cars12,cars6,res50,res60,res70,fsrperf,fsrbal,fsrqual,ue,fxaa,ai4,ai8,ai12,ai24; ac: low,nopost,msaa2,msaa4,noaa,shadow512,shadow2k,nomirror,staticrefl,world5,nosmoke)")
     ap.add_argument("--start", help="cell to load with coc (default SanctuaryExt / Riverwood)")
     ap.add_argument("--warmup", type=float, help="seconds after the first VR frame to skip (loading)")
     ap.add_argument("--seconds", type=float, default=90, help="seconds to measure")
