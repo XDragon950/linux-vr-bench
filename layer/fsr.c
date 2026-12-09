@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 void flog(const char *fmt, ...);  // xrbench_layer.c
 extern PFN_xrAcquireSwapchainImage next_acq;
@@ -43,7 +44,7 @@ typedef struct Proxy {
   struct Proxy *next;
   XrSwapchain real;
   uint32_t in_w, in_h, out_w, out_h, n, acq, rel; int released, used;
-  VkFormat fmt; int srgb_fix;
+  VkFormat fmt; int srgb_fix; int proj;   // proj: last used in a projection (eye) layer
   VkImage img[MAXIMG]; VkDeviceMemory mem[MAXIMG]; VkImageView view[MAXIMG]; VkDescriptorSet ds[MAXIMG];
   uint32_t rn, ridx; VkImage rimg[MAXIMG]; VkImageView rview[MAXIMG]; VkFramebuffer rfb[MAXIMG];
   VkImage mid; VkDeviceMemory mid_mem; VkImageView mid_view; VkFramebuffer mid_fb; VkDescriptorSet mid_ds;
@@ -264,9 +265,22 @@ static Proxy *find(XrSwapchain sc) {
   return NULL;
 }
 
+// XRBENCH_FSR_ONLY="1920x1080,..." limits proxying to swapchains of those sizes (e.g. only a game's
+// menu layer, to watch it with XRBENCH_FSR_DUMP_EVERY without touching the eye buffers)
+static int size_allowed(uint32_t w, uint32_t h) {
+  const char *only = getenv("XRBENCH_FSR_ONLY");
+  if (!only || !*only) return 1;
+  char want[32]; snprintf(want, sizeof want, "%ux%u", w, h);
+  for (const char *c = only; c && *c; c = strchr(c, ',') ? strchr(c, ',') + 1 : NULL) {
+    size_t n = strcspn(c, ",");
+    if (n == strlen(want) && !strncmp(c, want, n)) return 1;
+  }
+  return 0;
+}
+
 XrResult fsr_create_swapchain(XrSession s, const XrSwapchainCreateInfo *ci, XrSwapchain *out) {
   // OpenComposite asks only for TRANSFER_DST (it copies the game's eye texture in)
-  if (!vk_ok || !(ci->usageFlags & (XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT)) ||
+  if (!vk_ok || !size_allowed(ci->width, ci->height) || !(ci->usageFlags & (XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT)) ||
       (ci->usageFlags & XR_SWAPCHAIN_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) || ci->arraySize != 1 || ci->faceCount != 1 ||
       ci->mipCount != 1 || ci->sampleCount != 1 || ci->width < 512)
     return next_create_sc(s, ci, out);
@@ -403,7 +417,7 @@ static void record_view(VkCommandBuffer cb, Proxy *p, XrRect2Di in, XrRect2Di o)
 }
 
 // --- one-off image dump (FSR_DUMP) to check the output visually ---------------------------------
-typedef struct { VkBuffer buf; VkDeviceMemory mem; uint32_t w, h; VkFormat f; const char *name; int small; } Dump;
+typedef struct { VkBuffer buf; VkDeviceMemory mem; uint32_t w, h; VkFormat f; const char *name; int small, idx; } Dump;
 static void dump_record(VkCommandBuffer cb, Dump *d, VkImage img, VkImageLayout layout) {
   VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = (VkDeviceSize)d->w * d->h * 4,
     .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
@@ -422,13 +436,13 @@ static void dump_record(VkCommandBuffer cb, Dump *d, VkImage img, VkImageLayout 
 static void dump_write(Dump *d) {
   const char *log = getenv("XRBENCH_LOG");
   char path[4096];
-  if (d->small) snprintf(path, sizeof path, "%s.f%06ld.ppm", log ? log : "/tmp/fsr", frame_no);
+  if (d->small) snprintf(path, sizeof path, "%s.f%06ld-%d.ppm", log ? log : "/tmp/fsr", frame_no, d->idx);
   else snprintf(path, sizeof path, "%s.%s.ppm", log ? log : "/tmp/fsr", d->name);
   unsigned char *px; p_vkMapMemory(vd, d->mem, 0, VK_WHOLE_SIZE, 0, (void **)&px);
   FILE *f = fopen(path, "wb");
   if (f) {
     int bgr = d->f == VK_FORMAT_B8G8R8A8_SRGB || d->f == VK_FORMAT_B8G8R8A8_UNORM;
-    uint32_t step = d->small ? 4 : 1, ow = d->w / step, oh = d->h / step;   // small: every 4th pixel
+    uint32_t step = d->small ? d->small : 1, ow = d->w / step, oh = d->h / step;   // small: every Nth pixel
     fprintf(f, "P6\n%u %u\n255\n", ow, oh);
     for (uint32_t y = 0; y < oh; y++)
       for (uint32_t x = 0; x < ow; x++) {
@@ -442,6 +456,28 @@ static void dump_write(Dump *d) {
   p_vkDestroyBuffer(vd, d->buf, NULL); p_vkFreeMemory(vd, d->mem, NULL);
 }
 
+// periodic dumps stop once "$XRBENCH_LOG.nowatch" exists (checked once per dump interval)
+static int watching(void) {
+  static long checked = -1; static int on = 1;
+  if (checked != frame_no) {
+    checked = frame_no;
+    const char *log = getenv("XRBENCH_LOG"); char path[4096];
+    snprintf(path, sizeof path, "%s.nowatch", log ? log : "/tmp/fsr");
+    on = access(path, F_OK) != 0;
+  }
+  return on;
+}
+
+// XRBENCH_FSR_DUMP_STEP for eye layers, once $XRBENCH_LOG.full exists (so menu-time snapshots stay small and cheap)
+static int full_step(void) {
+  static int step = -1;
+  if (step < 0) { const char *e = getenv("XRBENCH_FSR_DUMP_STEP"); step = e ? atoi(e) : 0; }
+  if (step <= 0) return 0;
+  const char *log = getenv("XRBENCH_LOG"); char path[4096];
+  snprintf(path, sizeof path, "%s.full", log ? log : "/tmp/fsr");
+  return access(path, F_OK) == 0 ? step : 0;
+}
+
 // Rewrite projection/quad layers that use proxy swapchains; returns next_end's result.
 XrResult fsr_end_frame(XrSession s, const XrFrameEndInfo *info) {
   frame_no++;
@@ -452,7 +488,7 @@ XrResult fsr_end_frame(XrSession s, const XrFrameEndInfo *info) {
   if (nl > 16) return next_end(s, info);
   Proxy *used[16]; int nused = 0;
   VkCommandBuffer cb = VK_NULL_HANDLE;
-  Dump dump[2]; int ndump = 0;
+  Dump dump[16]; int ndump = 0;
   pthread_mutex_lock(&fmu);
   for (Proxy *p = proxies; p; p = p->next) p->used = 0;
   for (uint32_t l = 0; l < nl; l++) {
@@ -487,17 +523,20 @@ XrResult fsr_end_frame(XrSession s, const XrFrameEndInfo *info) {
       o.extent.height = (int32_t)lroundf(in.extent.height * (float)p->out_h / p->in_h);
       record_view(cb, p, in, o);
       subs[k]->swapchain = p->real; subs[k]->imageRect = o;
-      if (info->layers[l]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) views[l][k].next = NULL;  // drop depth info (size mismatch)
+      p->proj = info->layers[l]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION;
+      if (p->proj) views[l][k].next = NULL;  // drop depth info (size mismatch)
     }
   }
   for (int i = 0; i < nused; i++) {
     Proxy *p = used[i];
-    if (dump_every && frame_no % dump_every == 0 && ndump == 0) {
-      dump[0] = (Dump){.w = p->out_w, .h = p->out_h, .f = p->fmt, .name = "every", .small = 1};
-      dump_record(cb, &dump[0], p->rimg[p->ridx], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-      ndump = 1;
+    if (dump_every && frame_no % dump_every == 0 && ndump < 16 && watching()) {   // every layer: eyes and overlays (menus)
+      int step = full_step();    // every Nth pixel for eye layers (1 = full size); default 2, or 4 if wide
+      dump[ndump] = (Dump){.w = p->out_w, .h = p->out_h, .f = p->fmt, .name = "every",
+                           .small = step > 0 && p->proj ? step : (p->out_w > 2000 ? 4 : 2), .idx = i};
+      dump_record(cb, &dump[ndump], p->rimg[p->ridx], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+      ndump++;
     }
-    if (frame_no == dump_at && ndump == 0) {
+    if (frame_no == dump_at && !dump_every && ndump == 0) {
       dump[0] = (Dump){.w = p->in_w, .h = p->in_h, .f = p->fmt, .name = "src"};
       dump_record(cb, &dump[0], p->img[p->rel], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
       dump[1] = (Dump){.w = p->out_w, .h = p->out_h, .f = p->fmt, .name = "fsr"};

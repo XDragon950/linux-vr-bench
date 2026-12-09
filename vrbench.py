@@ -14,7 +14,7 @@ Examples:
     ./vrbench.py generic --appid 450390 --exe TheLab.exe --warmup 60 --seconds 60
     ./vrbench.py analyze results/frames-....csv --hz 72
 """
-import argparse, json, os, re, shutil, signal, subprocess, sys, time
+import argparse, json, os, re, shlex, shutil, signal, subprocess, sys, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -84,6 +84,11 @@ PROFILES = {
         warmup=110,
         base="[Display]\nbEnableAutoDynamicResolution=0\n",   # fixed resolution, so runs are comparable
         tweaks=SKYRIM_TWEAKS),
+    "acc": dict(
+        name="Assetto Corsa Competizione", appid="805550", exe="acc.exe", args=["-vr", "hmd=SteamVR"],
+        module="acc",             # menus/race/camera are driven by acc.py (virtual gamepad + broadcasting)
+        mult_area=False, controllers=None, press=[], warmup=20,   # warmup counts from the race being under way
+        base="", tweaks=None),
 }
 
 # ---------------------------------------------------------------------------------------------------
@@ -195,7 +200,7 @@ def merge_ini(text, overrides):
 # ---------------------------------------------------------------------------------------------------
 # analysis
 
-def analyze(csv, hz, warmup, seconds=None):
+def analyze(csv, hz, warmup, seconds=None, t_abs=None):
     rows, swapchains, timing = [], [], None
     for line in Path(csv).read_text().splitlines():
         if "# swapchain " in line:      # log lines can land in the middle of a CSV row
@@ -213,7 +218,7 @@ def analyze(csv, hz, warmup, seconds=None):
                 pass      # a log line written into the middle of a row
     if not rows:
         return None
-    t0 = rows[0][0]
+    t0 = t_abs if t_abs is not None else rows[0][0]
     sel = [r for r in rows if r[0] - t0 >= warmup and (seconds is None or r[0] - t0 < warmup + seconds)]
     if len(sel) < 30:
         return None
@@ -235,10 +240,24 @@ def analyze(csv, hz, warmup, seconds=None):
             "pct_slower": round(100 * (len(iv) - full - half) / len(iv), 1),
             "fps_per_10s": buckets, "swapchains": swapchains, "hz": hz, "timing": timing}
 
+GPU_IDLE = Path("/sys/class/drm/card0/device/tile0/gt0/gtidle/idle_residency_ms")   # Intel Xe
+
+def gpu_idle_ms():
+    try:
+        return int(GPU_IDLE.read_text())
+    except (OSError, ValueError):
+        return None
+
+def _area(sc):
+    try:
+        w, h = sc.split()[0].split("x"); return int(w) * int(h)
+    except ValueError:
+        return 0
+
 def print_report(r, title):
     hz = r["hz"]
     print(f"\n{title} - simulated headset at {hz} Hz "
-          f"(eye buffer {r['swapchains'][0] if r['swapchains'] else '?'})")
+          f"(eye buffer {max(r['swapchains'], key=_area) if r['swapchains'] else '?'})")
     print(f"  Measured {r['frames']} frames over {r['seconds']} s: {r['fps']} fps average")
     print(f"  Frame time: median {r['frame_ms_p50']} ms, 95th pct {r['frame_ms_p95']} ms, "
           f"99th pct {r['frame_ms_p99']} ms (budget {1000 / hz:.1f} ms)")
@@ -256,6 +275,10 @@ def print_report(r, title):
     print(f"  -> {v}")
     if r.get("timing"):
         print(f"  Blocking per frame (ms): {r['timing']}")
+    if r.get("gpu_busy_pct") is not None:
+        print(f"  GPU busy during the measurement: {r['gpu_busy_pct']}%"
+              + (" (with a paced headset, frames that just miss a refresh leave the GPU waiting; "
+                 "use --unpaced to see how far off the limit is)" if r["gpu_busy_pct"] < 85 and r["pct_full_rate"] < 95 else ""))
 
 # ---------------------------------------------------------------------------------------------------
 
@@ -285,7 +308,7 @@ def run(a, prof):
     out = Path(a.out or HERE / "results" / a.profile); out.mkdir(parents=True, exist_ok=True)
     tag = (f"{'-unpaced' if a.unpaced else ''}{'-nopk' if a.no_perfkit else ''}{'-fsr' if a.fsr else ''}"
            f"{'-' + '+'.join(a.tweaks) if a.tweaks else ''}")
-    scale_tag = f"-x{a.scale:g}" if prof.get("mygames") else ""
+    scale_tag = f"-x{a.scale:g}" if prof.get("mygames") or prof.get("module") else ""
     csv = out / f"frames-{a.profile}-{a.hz}hz{scale_tag}{tag}-{time.strftime('%Y%m%d-%H%M%S')}.csv"
 
     # --- things we change, with backups (a leftover backup means an interrupted run: restore it first)
@@ -301,9 +324,20 @@ def run(a, prof):
             if bak.exists():
                 shutil.copy2(bak, f) if bak.stat().st_size else f.unlink(missing_ok=True)
             backups[f] = (bak, f.read_bytes() if f.exists() else b"")
+    module = __import__(prof["module"]) if prof.get("module") else None
+    module_files = []
+    if module:     # leftover backups mean an interrupted run: put the originals back first
+        for d in module.BACKUP_DIRS:
+            for bak in (prefix / d).glob("*.xrbench-backup"):
+                orig = bak.with_name(bak.name[:-len(".xrbench-backup")])
+                content = bak.read_bytes()
+                orig.write_bytes(content) if content else orig.unlink(missing_ok=True)
+                bak.unlink()
     vr_backup = VRPATH.read_bytes() if VRPATH.exists() else None
     if vr_backup and oc in json.loads(vr_backup).get("runtime", []):     # left behind by an interrupted run
         d = json.loads(vr_backup); d["runtime"] = [r for r in d["runtime"] if r != oc]
+        if not d["runtime"] and (steam / "steamapps/common/SteamVR").exists():
+            d["runtime"] = [str(steam / "steamapps/common/SteamVR")]
         vr_backup = json.dumps(d, indent=1).encode()
     perfkit_on, perfkit_off = game_dir / "dxgi.dll", game_dir / "dxgi.dll.xrbench-off"
     if perfkit_off.exists() and not perfkit_on.exists():
@@ -318,7 +352,8 @@ def run(a, prof):
 
     proton_env = dict(os.environ, STEAM_COMPAT_CLIENT_INSTALL_PATH=str(steam), STEAM_COMPAT_DATA_PATH=str(prefix),
                       SteamAppId=prof["appid"], SteamGameId=prof["appid"])
-    monado = game = None
+    monado = game = driver = None
+    idle0 = idle1 = None
     try:
         # launched outside Steam, steam_api would ask Steam to relaunch the game and quit
         if appid_txt_ours:
@@ -342,6 +377,16 @@ def run(a, prof):
             for f, (bak, content) in backups.items():
                 bak.write_bytes(content)
                 f.write_text(merge_ini(content.decode(errors="replace"), settings))
+        if module:
+            originals, gfx, opponents = module.prepare(prefix, RENDER_MULT * a.scale, a.tweaks)
+            for f, content in originals.items():
+                f.with_name(f.name + ".xrbench-backup").write_bytes(content)
+                module_files.append((f, content))
+            if RENDER_MULT * a.scale > module.PD_MAX + 1e-6:
+                print(f"Note: ACC caps pixel density at {module.PD_MAX}; --scale {a.scale:g} becomes "
+                      f"{module.PD_MAX / RENDER_MULT:.3f} (the most ACC will render).")
+            print(f"Settings: pixel density {gfx['pixelDensity']}, {opponents} AI opponents, "
+                  + ", ".join(f"{k}={v}" for k, v in gfx.items() if k != "pixelDensity"))
         if vr_backup is not None:
             d = json.loads(vr_backup); d["runtime"] = [oc]
             VRPATH.write_text(json.dumps(d, indent=1))
@@ -366,42 +411,78 @@ def run(a, prof):
                    XR_API_LAYER_PATH=str(LAYER_DIR), XR_ENABLE_API_LAYERS=LAYER_NAME, XRBENCH_LOG=str(csv))
         if overrides:
             env["WINEDLLOVERRIDES"] = ";".join(overrides)
+        if module and getattr(module, "WATCH_SIZES", None):
+            # let the driver see the game's menus: proxy only the menu layer (or everything with --fsr)
+            # (--watch: every layer, and snapshots continue through the race - for looking, not measuring)
+            env["XRBENCH_FSR_DUMP_EVERY"] = str(a.hz)
+            if not a.fsr:
+                env["XRBENCH_FSR_RATIO"] = "1.02"
+                if not a.watch:
+                    env["XRBENCH_FSR_ONLY"] = module.WATCH_SIZES
         if a.fsr:
             ratio = a.fsr_ratio or (1 / a.scale if a.scale < 0.99 else 0)
             if ratio > 1.01:
                 env.update(XRBENCH_FSR_RATIO=f"{ratio:.4f}", XRBENCH_FSR_SHARPNESS=str(a.fsr_sharpness))
                 if a.fsr_dump:
                     env["XRBENCH_FSR_DUMP"] = str(a.fsr_dump)
-                if a.watch:
+                if a.watch and not module:
                     env["XRBENCH_FSR_DUMP_EVERY"] = str(int(a.watch * a.hz))
             else:
                 print("Note: --fsr needs --scale < 1 (or --fsr-ratio > 1); running without it.")
         print(f"Launching {prof['name']} on a simulated headset at {a.hz} Hz"
-              + (f", render scale {a.scale:g}" if backups else "")
+              + (f", render scale {a.scale:g}" if backups or module else "")
               + (f", tweaks {','.join(a.tweaks)}" if a.tweaks else "") + (", vrperfkit" if perfkit else "")
-              + (", FSR" if "XRBENCH_FSR_RATIO" in env else "") + "...")
+              + (", FSR" if a.fsr and "XRBENCH_FSR_RATIO" in env else "") + "...")
         # waitforexitandrun goes through Proton's steam.exe, which sets up Proton's OpenVR bridge
-        game = subprocess.Popen([str(proton), "waitforexitandrun", str(exe)], cwd=game_dir, env=env,
+        game = subprocess.Popen([str(proton), "waitforexitandrun", str(exe), *prof.get("args", [])],
+                                cwd=exe.parent, env=env,
                                 stdout=open(out / "game.log", "w"), stderr=subprocess.STDOUT, start_new_session=True)
+        if module:
+            driver = module.Driver(time.time(), log=lambda m: print(m, flush=True))
+            driver.csv = str(csv) if "XRBENCH_FSR_DUMP_EVERY" in env else None
+            driver.keep_watching = bool(a.watch)
+            driver.start()
         presses = sorted((float(t), rest) for t, rest in
                          (x.split(":", 1) for x in (a.press if a.press is not None else prof["press"])))
         t_first, deadline = None, time.time() + 240
         while game.poll() is None:
             if t_first is None and csv.exists() and csv.stat().st_size > 300:
                 t_first = time.time()
-                print(f"VR session up; skipping {a.warmup:.0f} s of loading, then measuring {a.seconds:.0f} s...")
+                if driver:
+                    driver.t_first = t_first
+                print("VR session up; " + ("driving the menus into a race..." if driver else
+                      f"skipping {a.warmup:.0f} s of loading, then measuring {a.seconds:.0f} s..."), flush=True)
             while t_first and presses and time.time() - t_first >= presses[0][0]:
                 Path(f"{csv}.press").write_text(presses.pop(0)[1].replace(":", " ") + "\n")
                 time.sleep(0.6)         # the layer polls for the file every 15 frames
             if t_first is None and time.time() > deadline:
                 print("No VR frames within 4 minutes; giving up.")
                 break
+            if driver:
+                if driver.error:
+                    print("ACC: " + driver.error); break
+                if driver.ready is None:
+                    if time.time() - driver.launched > 480:
+                        print("ACC: no race after 8 minutes; giving up."); break
+                    time.sleep(1); continue
+                since = time.monotonic() - driver.ready
+                if since >= a.warmup and idle0 is None:
+                    idle0 = (time.monotonic(), gpu_idle_ms())
+                    print(f"Racing; measuring {a.seconds:.0f} s...", flush=True)
+                if since > a.warmup + a.seconds:
+                    idle1 = (time.monotonic(), gpu_idle_ms()); break
+                time.sleep(1); continue
+            if t_first and time.time() - t_first >= a.warmup and idle0 is None:
+                idle0 = (time.monotonic(), gpu_idle_ms())
             if t_first and time.time() - t_first > a.warmup + a.seconds + 2:
+                idle1 = (time.monotonic(), gpu_idle_ms())
                 break
             time.sleep(1)
         if game.poll() is not None and (t_first is None or time.time() - t_first < a.warmup + a.seconds):
             print(f"The game exited before the measurement finished; see {out / 'game.log'}")
     finally:
+        if driver:
+            driver.stop.set(); driver.join(5)
         if game and game.poll() is None:
             subprocess.run([str(wineserver), "-k"], env=dict(os.environ, WINEPREFIX=str(prefix / "pfx")), check=False)
             try:
@@ -423,12 +504,25 @@ def run(a, prof):
                 f.unlink(missing_ok=True)
             bak.unlink(missing_ok=True)
         Path(f"{csv}.press").unlink(missing_ok=True)
+        Path(f"{csv}.nowatch").unlink(missing_ok=True)
+        Path(f"{csv}.full").unlink(missing_ok=True)
+        if driver and not a.watch:
+            for f in out.glob(csv.name + ".f*.ppm"):
+                f.unlink(missing_ok=True)
+        for f, content in module_files:
+            f.write_bytes(content) if content else f.unlink(missing_ok=True)
+            f.with_name(f.name + ".xrbench-backup").unlink(missing_ok=True)
 
-    r = analyze(csv, a.hz, a.warmup, a.seconds) if csv.exists() else None
+    t_abs = driver.ready if driver else None
+    if driver and t_abs is None:
+        sys.exit(f"No race measurement (log: {csv}).")
+    r = analyze(csv, a.hz, a.warmup, a.seconds, t_abs=t_abs) if csv.exists() else None
     if not r:
         sys.exit(f"Not enough in-game frames recorded (log: {csv}).")
-    r.update(profile=a.profile, scale=a.scale if backups else None, tweaks=a.tweaks, perfkit=perfkit,
-             fsr="XRBENCH_FSR_RATIO" in env, unpaced=a.unpaced)
+    if idle0 and idle1 and idle0[1] is not None and idle1[1] is not None:
+        r["gpu_busy_pct"] = round(100 * (1 - (idle1[1] - idle0[1]) / 1000 / (idle1[0] - idle0[0])), 1)
+    r.update(profile=a.profile, scale=a.scale if backups or module else None, tweaks=a.tweaks, perfkit=perfkit,
+             fsr=bool(a.fsr) and "XRBENCH_FSR_RATIO" in env, unpaced=a.unpaced)
     csv.with_suffix(".json").write_text(json.dumps(r, indent=2))
     print_report(r, prof["name"])
     print(f"\n  Frame log: {csv}")
@@ -444,7 +538,7 @@ def main():
                     help="render resolution per axis relative to a Quest 2 (profiles only; 1.0 = 1832x1920-equivalent)")
     ap.add_argument("--tweaks", type=lambda v: [t for t in v.split(",") if t], default=[],
                     help="comma list of ini tweak groups (fo4vr: " + ",".join(FO4_TWEAKS) + "; skyrimvr: "
-                         + ",".join(SKYRIM_TWEAKS) + ")")
+                         + ",".join(SKYRIM_TWEAKS) + "; acc: epic,high,mid,low,lean,nomirror,shadowlow,texhigh,cars12,cars6,res50,res60,res70,fsrperf,fsrbal,fsrqual,ue,fxaa,ai4,ai8,ai12,ai24)")
     ap.add_argument("--start", help="cell to load with coc (default SanctuaryExt / Riverwood)")
     ap.add_argument("--warmup", type=float, help="seconds after the first VR frame to skip (loading)")
     ap.add_argument("--seconds", type=float, default=90, help="seconds to measure")
@@ -462,6 +556,7 @@ def main():
     ap.add_argument("--unpaced", action="store_true", help="make Monado's xrWaitFrame return at once")
     ap.add_argument("--appid", help="(generic) Steam app id")
     ap.add_argument("--exe", help="(generic) executable, relative to the game's install folder")
+    ap.add_argument("--game-args", default="", help="(generic) arguments for the game, e.g. '-vr hmd=SteamVR'")
     ap.add_argument("--proton", help="Proton name (e.g. 'Proton - Experimental') or path to its 'proton' script")
     ap.add_argument("--opencomposite", help="OpenComposite runtime directory")
     ap.add_argument("--monado-json", help="Monado's OpenXR runtime manifest")
@@ -479,12 +574,15 @@ def main():
     if a.profile == "generic":
         if not (a.appid and a.exe):
             ap.error("generic needs --appid and --exe")
-        prof = dict(name=f"Steam app {a.appid}", appid=a.appid, exe=a.exe, press=[], warmup=60,
+        prof = dict(name=f"Steam app {a.appid}", appid=a.appid, exe=a.exe, args=shlex.split(a.game_args),
+                    press=[], warmup=60,
                     controllers="simple" if a.press else None, tweaks={})
         if a.tweaks or a.scale != 1.0:
             ap.error("--tweaks/--scale only work with a game profile")
     else:
         prof = PROFILES[a.profile]
+        if prof.get("module"):
+            prof["tweaks"] = __import__(prof["module"]).TWEAKS
     bad = [t for t in a.tweaks if t not in prof["tweaks"]]
     if bad:
         ap.error(f"unknown tweak(s) {bad}; choose from {list(prof['tweaks'])}")
